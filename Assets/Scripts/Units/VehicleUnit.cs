@@ -18,6 +18,9 @@ namespace MilitarySandbox.Units
         [SerializeField] private GameObject selectionIndicator;
 
         private NavMeshAgent _agent;
+        private float _baseSpeed;
+        private float _ambushEndTime;
+        private float _ambushSpeedMultiplier = 1f;
 
         public string UnitName => unitName;
         public Faction Faction => faction;
@@ -25,11 +28,25 @@ namespace MilitarySandbox.Units
         public bool IsSelected { get; private set; }
         public bool HasMoveOrder { get; private set; }
         public Vector3 CurrentDestination { get; private set; }
+        public bool IsAmbushed => Time.time < _ambushEndTime;
 
         private void Awake()
         {
             _agent = GetComponent<NavMeshAgent>();
+            _baseSpeed = _agent != null ? _agent.speed : 8f;
             SetSelected(false);
+        }
+
+        /// <summary>
+        /// Triggers GDD 7.1 Ambush Response RNG: temporary speed penalty random(0.5, 0.75) for duration seconds.
+        /// </summary>
+        public void ApplyAmbushPenalty(float duration = 10f)
+        {
+            if (_agent == null) return;
+
+            _ambushSpeedMultiplier = Random.Range(0.5f, 0.75f);
+            _ambushEndTime = Time.time + duration;
+            _agent.speed = _baseSpeed * _ambushSpeedMultiplier;
         }
 
         public void AssignDivision(DivisionGroup division)
@@ -63,6 +80,12 @@ namespace MilitarySandbox.Units
 
         private void Update()
         {
+            if (!IsAmbushed && _agent != null && !Mathf.Approximately(_agent.speed, _baseSpeed))
+            {
+                _ambushSpeedMultiplier = 1f;
+                _agent.speed = _baseSpeed;
+            }
+
             if (HasMoveOrder && _agent != null && !_agent.pathPending)
             {
                 if (_agent.remainingDistance <= _agent.stoppingDistance + 0.25f)

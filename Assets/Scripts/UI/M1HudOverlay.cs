@@ -35,7 +35,10 @@ namespace MilitarySandbox.UI
                 else if (selCtrl.SelectedUnits.Count == 1)
                 {
                     var u = selCtrl.SelectedUnits[0];
-                    selText = $"Selection: {u.UnitName} (Single)";
+                    var hp = u.GetComponent<MilitarySandbox.Combat.VehicleHealth>();
+                    string hpStr = hp != null ? $"HP {hp.CurrentHealth:0}/{hp.MaxHealth:0}" : "";
+                    string ambushStr = u.IsAmbushed ? " [AMBUSHED]" : "";
+                    selText = $"Selection: {u.UnitName} ({hpStr}{ambushStr})";
                     var det = u.GetComponent<MilitarySandbox.Detection.UnitDetection>();
                     var radio = u.GetComponent<MilitarySandbox.Detection.RadioComms>();
                     if (det != null && radio != null)
@@ -45,13 +48,27 @@ namespace MilitarySandbox.UI
                 }
             }
 
-            GUILayout.BeginArea(new Rect(16, 16, 560, string.IsNullOrEmpty(intelText) ? 120 : 145), _boxStyle);
+            GUILayout.BeginArea(new Rect(16, 16, 560, string.IsNullOrEmpty(intelText) ? 145 : 170), _boxStyle);
             GUILayout.Label($"M1 Prototype | {timeText}", _labelStyle);
             GUILayout.Label(selText, _labelStyle);
             if (!string.IsNullOrEmpty(intelText))
             {
                 GUILayout.Label(intelText, _labelStyle);
             }
+
+            var points = FindObjectsByType<MilitarySandbox.Objectives.CapturePoint>();
+            if (points.Length > 0)
+            {
+                string pts = "Objectives: ";
+                for (int i = 0; i < points.Length; i++)
+                {
+                    var p = points[i];
+                    string state = p.IsContested ? "CONTESTED" : p.Owner.ToString();
+                    pts += $"{p.PointName} [{state}]  ";
+                }
+                GUILayout.Label(pts, _labelStyle);
+            }
+
             GUILayout.Label("Select: LMB = Division | Double-Click / Ctrl+LMB = Single | RMB = Move", _labelStyle);
             GUILayout.Label("Camera: WASD / Arrows = Pan | Scroll = Zoom | Q/E or RMB-Drag = Rotate", _labelStyle);
             GUILayout.EndArea();
