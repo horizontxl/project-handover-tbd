@@ -5,23 +5,34 @@ using UnityEngine;
 namespace MilitarySandbox.Combat
 {
     /// <summary>
-    /// Basic prototype combat: fires on known hostile units within range and Line of Sight,
-    /// and triggers Ambush Response RNG when hitting an unaware target.
+    /// Full prototype combat system: target prioritization, accuracy with suppression penalty,
+    /// ballistic armor resolution, and Ambush Response RNG trigger (GDD 7 & 10).
     /// </summary>
     [RequireComponent(typeof(VehicleUnit))]
     [RequireComponent(typeof(RadioComms))]
     [RequireComponent(typeof(VehicleHealth))]
     public class UnitCombat : MonoBehaviour
     {
-        [Header("Weapon")]
+        [Header("Weapon & Ballistics")]
         [SerializeField] private float attackRange = 32f;
         [SerializeField] private float fireCooldown = 2.2f;
-        [SerializeField] private float damagePerShot = 25f;
+        [SerializeField, Range(0.1f, 1f)] private float baseAccuracy = 0.85f;
         [SerializeField] private float muzzleHeight = 1.0f;
         [SerializeField] private LayerMask obstacleMask = ~0;
 
-        [Header("Ambush")]
+        [SerializeField] private AmmoStats primaryAmmo = new AmmoStats
+        {
+            type = AmmoType.APFSDS,
+            penetration = 220f,
+            baseDamage = 35f,
+            antiLightVehicleRating = 7,
+            antiFortificationRating = 3
+        };
+
+        [Header("Ambush & Suppression")]
         [SerializeField] private float ambushPenaltyDuration = 10f;
+        [SerializeField] private float suppressionPerIncomingShot = 0.25f;
+        [SerializeField] private float suppressionRecoveryRate = 0.1f;
 
         [Header("Tracer Visual")]
         [SerializeField] private float tracerDuration = 0.14f;
@@ -30,8 +41,11 @@ namespace MilitarySandbox.Combat
         private RadioComms _radio;
         private VehicleHealth _health;
         private float _nextFireTime;
+        private float _suppressionLevel; // 0.0 = calm, 1.0 = max suppressed
         private LineRenderer _tracerLine;
         private float _tracerHideTime;
+
+        public float SuppressionLevel => _suppressionLevel;
 
         private void Awake()
         {
@@ -67,6 +81,11 @@ namespace MilitarySandbox.Combat
                 _tracerLine.enabled = false;
             }
 
+            if (_suppressionLevel > 0f)
+            {
+                _suppressionLevel = Mathf.Max(0f, _suppressionLevel - suppressionRecoveryRate * Time.deltaTime);
+            }
+
             if (_health.IsDestroyed || Time.time < _nextFireTime) return;
 
             var target = AcquireTarget();
@@ -77,10 +96,16 @@ namespace MilitarySandbox.Combat
             }
         }
 
+        public void ApplySuppression(float amount)
+        {
+            _suppressionLevel = Mathf.Clamp01(_suppressionLevel + amount);
+        }
+
         private VehicleUnit AcquireTarget()
         {
-            VehicleUnit best = null;
-            float bestDistSq = attackRange * attackRange;
+            VehicleUnit bestTarget = null;
+            float bestScore = float.MinValue;
+            float maxRangeSq = attackRange * attackRange;
 
             foreach (var kvp in _radio.KnownEnemies)
             {
@@ -92,14 +117,29 @@ namespace MilitarySandbox.Combat
                 if (targetHealth == null || targetHealth.IsDestroyed) continue;
 
                 float distSq = (intel.Enemy.transform.position - transform.position).sqrMagnitude;
-                if (distSq <= bestDistSq && HasLineOfSight(intel.Enemy))
+                if (distSq > maxRangeSq || !HasLineOfSight(intel.Enemy)) continue;
+
+                // Score combines fixed target priority and proximity (closer targets break ties)
+                float priorityWeight = GetTargetPriorityWeight(intel.Enemy);
+                float distanceFactor = 1f - (distSq / maxRangeSq);
+                float totalScore = priorityWeight + distanceFactor;
+
+                if (totalScore > bestScore)
                 {
-                    bestDistSq = distSq;
-                    best = intel.Enemy;
+                    bestScore = totalScore;
+                    bestTarget = intel.Enemy;
                 }
             }
 
-            return best;
+            return bestTarget;
+        }
+
+        private float GetTargetPriorityWeight(VehicleUnit enemy)
+        {
+            // Higher armor values indicate heavier priority targets (e.g. MBT > IFV > Recon)
+            var health = enemy.GetComponent<VehicleHealth>();
+            if (health == null) return 1f;
+            return health.MaxHealth >= 150f ? 10f : 5f;
         }
 
         private bool HasLineOfSight(VehicleUnit target)
@@ -121,7 +161,7 @@ namespace MilitarySandbox.Combat
 
         private void FireAt(VehicleUnit target)
         {
-            // Trigger Ambush Response RNG if the target did not currently know about this attacker.
+            // 1. Trigger Ambush Response RNG if target was unaware of attacker
             var targetRadio = target.GetComponent<RadioComms>();
             bool targetAware = targetRadio != null && targetRadio.KnownEnemies.ContainsKey(_selfUnit);
             if (!targetAware)
@@ -129,16 +169,40 @@ namespace MilitarySandbox.Combat
                 target.ApplyAmbushPenalty(ambushPenaltyDuration);
             }
 
-            var targetHealth = target.GetComponent<VehicleHealth>();
-            if (targetHealth != null)
+            // 2. Apply suppression to target regardless of hit/miss
+            var targetCombat = target.GetComponent<UnitCombat>();
+            if (targetCombat != null)
             {
-                targetHealth.TakeDamage(damagePerShot);
+                targetCombat.ApplySuppression(suppressionPerIncomingShot);
+            }
+
+            // 3. Calculate hit probability (penalized by distance and own suppression)
+            float dist = Vector3.Distance(transform.position, target.transform.position);
+            float rangePenalty = Mathf.Lerp(0f, 0.25f, dist / attackRange);
+            float suppressionPenalty = _suppressionLevel * 0.35f;
+            float finalHitChance = Mathf.Clamp(baseAccuracy - rangePenalty - suppressionPenalty, 0.1f, 0.98f);
+
+            bool isHit = Random.value <= finalHitChance;
+            Vector3 tracerEnd = target.transform.position + Vector3.up * muzzleHeight;
+
+            if (isHit)
+            {
+                var targetHealth = target.GetComponent<VehicleHealth>();
+                if (targetHealth != null)
+                {
+                    targetHealth.ApplyBallisticHit(transform.position, primaryAmmo);
+                }
+            }
+            else
+            {
+                // Offset tracer slightly on miss for clear visual feedback
+                tracerEnd += Random.insideUnitSphere * 1.5f;
             }
 
             if (_tracerLine != null)
             {
                 _tracerLine.SetPosition(0, transform.position + Vector3.up * muzzleHeight);
-                _tracerLine.SetPosition(1, target.transform.position + Vector3.up * muzzleHeight);
+                _tracerLine.SetPosition(1, tracerEnd);
                 _tracerLine.enabled = true;
                 _tracerHideTime = Time.time + tracerDuration;
             }
